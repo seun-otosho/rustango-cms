@@ -659,6 +659,22 @@ pub trait PageTypeHandler: Send + Sync + 'static {
             .collect())
     }
 
+    /// Static `(field name, widget kind)` pairs for this type's declared
+    /// `#[field]`s — the same identity `widgets()` reports, but with no
+    /// pool access and no per-row value fetch. Field name/kind are fixed
+    /// at compile time; only `widgets()`'s `value`/`options` differ per
+    /// row. Code that only needs to know *which* field holds (for
+    /// example) an image — not its current value — should call this
+    /// instead of `widgets()`, to avoid paying for a row load it throws
+    /// away (see [`crate::meta_tags::fallback_share_image`]).
+    ///
+    /// Default returns an empty slice; `#[derive(PageType)]` emits the
+    /// real list from its declared fields. Snippet-M2M relations are
+    /// not included — they carry no image-shaped data.
+    fn widget_schema(&self) -> &'static [(&'static str, crate::widget::WidgetKind)] {
+        &[]
+    }
+
     /// Declared Page↔Snippet many-to-many relations as
     /// `(relation_name, snippet_type)` pairs. Macro-generated
     /// from the struct-level `#[page_type(snippet_m2m(name = "Type", …))]`

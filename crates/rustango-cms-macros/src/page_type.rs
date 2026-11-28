@@ -728,6 +728,7 @@ pub fn expand(input: DeriveInput) -> Result<TokenStream> {
         let save = emit_save_body(ident, &fields, has_ext, &m2m)?;
         (widgets, load, save)
     };
+    let widget_schema_method = emit_widget_schema_method(&fields, has_ext);
 
     // #243 — surface the declared M2M relations to the public renderer,
     // which resolves each into `snippet_relations.<name>`. Only emitted
@@ -978,6 +979,7 @@ pub fn expand(input: DeriveInput) -> Result<TokenStream> {
             }
 
             #m2m_relations_method
+            #widget_schema_method
             #widgets_body
             #load_body
             #save_body
@@ -985,6 +987,31 @@ pub fn expand(input: DeriveInput) -> Result<TokenStream> {
 
         #registration
     })
+}
+
+/// Emit `widget_schema()` — the `(name, kind)` of each declared
+/// `#[field]`, with no DB access. Each field's widget kind is fixed by
+/// its `widget = …` attribute (the same identifier `emit_widget_call`
+/// passes to `WidgetKind::#ident`, including the `Stream` / `Custom` /
+/// `ModelChooser` special cases, whose dedicated `Widget::` constructors
+/// set exactly that kind) — only `widgets()`'s per-row `value` differs,
+/// so this never needs the row. Returns the default empty-slice method
+/// (inherited from the trait) when there's no extension table to
+/// describe, matching `widgets()`'s own no-op case.
+fn emit_widget_schema_method(fields: &[FieldConfig], has_ext: bool) -> TokenStream {
+    if !has_ext {
+        return quote! {};
+    }
+    let entries = fields.iter().map(|f| {
+        let name_str = f.name.to_string();
+        let kind = &f.widget;
+        quote! { (#name_str, ::rustango_cms::WidgetKind::#kind) }
+    });
+    quote! {
+        fn widget_schema(&self) -> &'static [(&'static str, ::rustango_cms::WidgetKind)] {
+            &[ #(#entries),* ]
+        }
+    }
 }
 
 /// Emit `widgets()` — load the extension row (if any) + build one Widget

@@ -616,6 +616,7 @@ async fn render_inner(
     // (loaded above), else its code-made fields, looked up concurrently.
     let mut child_photos: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
     let mut lookups = rustango::__private_runtime::tokio::task::JoinSet::new();
+    let mut needs_fallback: Vec<&crate::page::Page> = Vec::new();
     for child in children.iter().filter(|c| c.og_image_media_id.is_none()) {
         let Some(id) = child.id.get().copied() else { continue };
         match builder_by_child.get(&id) {
@@ -623,11 +624,38 @@ async fn render_inner(
                 child_photos.insert(id, *photo);
             }
             Some(_) => {}
-            None => {
-                let (pool, child) = (t.pool().clone(), child.clone());
-                lookups.spawn(async move { (id, crate::meta_tags::fallback_share_image(&pool, &child).await) });
-            }
+            None => needs_fallback.push(child),
         }
+    }
+    // One `PageType` row per distinct type among the children that still
+    // need a fallback lookup, instead of one per child — children usually
+    // share a handful of types, so this collapses N queries into a few.
+    let page_types_by_id: std::collections::HashMap<i64, crate::page_type_model::PageType> = {
+        let mut type_ids: Vec<i64> = needs_fallback.iter().map(|c| c.page_type_id).collect();
+        type_ids.sort_unstable();
+        type_ids.dedup();
+        if type_ids.is_empty() {
+            Default::default()
+        } else {
+            use rustango::core::Column as _;
+            use rustango::sql::FetcherPool as _;
+            crate::page_type_model::PageType::objects()
+                .where_(crate::page_type_model::PageType::id.is_in(type_ids.iter().copied()))
+                .fetch(t.pool())
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|pt| pt.id.get().copied().map(|id| (id, pt)))
+                .collect()
+        }
+    };
+    for child in needs_fallback {
+        let Some(id) = child.id.get().copied() else { continue };
+        let Some(page_type) = page_types_by_id.get(&child.page_type_id) else { continue };
+        let (pool, child, page_type) = (t.pool().clone(), child.clone(), page_type.clone());
+        lookups.spawn(async move {
+            (id, crate::meta_tags::fallback_share_image_for_type(&pool, &child, &page_type).await)
+        });
     }
     while let Some(done) = lookups.join_next().await {
         if let Ok((id, Some(photo))) = done {
