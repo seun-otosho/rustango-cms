@@ -49,10 +49,28 @@ pub(crate) fn first_image_in_extension(
     widgets: &[crate::widget::Widget],
     extension: &Value,
 ) -> Option<i64> {
+    first_image_by_name_kind(widgets.iter().map(|w| (w.name.as_str(), w.kind)), extension)
+}
+
+/// Same lookup as [`first_image_in_extension`], but over a type's static
+/// `(name, kind)` schema ([`crate::page_type::PageTypeHandler::widget_schema`])
+/// instead of a full per-row `Widget` list — for callers that don't need
+/// (and shouldn't pay to load) each field's current `value`.
+pub(crate) fn first_image_in_schema(
+    schema: &[(&str, crate::widget::WidgetKind)],
+    extension: &Value,
+) -> Option<i64> {
+    first_image_by_name_kind(schema.iter().copied(), extension)
+}
+
+fn first_image_by_name_kind<'a>(
+    fields: impl Iterator<Item = (&'a str, crate::widget::WidgetKind)>,
+    extension: &Value,
+) -> Option<i64> {
     use crate::widget::WidgetKind;
-    widgets.iter().find_map(|w| {
-        let value = extension.get(&w.name)?;
-        match w.kind {
+    fields.into_iter().find_map(|(name, kind)| {
+        let value = extension.get(name)?;
+        match kind {
             WidgetKind::MediaPicker => media_id(Some(value)),
             WidgetKind::Stream => {
                 let parsed;
@@ -74,27 +92,45 @@ pub(crate) fn first_image_in_extension(
     })
 }
 
-/// The photo the renderer falls back to as a page's share image — the
-/// same lookup, loading what it needs itself (the admin's SEO check uses
-/// it; the renderer passes the data it already has).
-pub(crate) async fn fallback_share_image(pool: &rustango::sql::Pool, page: &crate::page::Page) -> Option<i64> {
-    use rustango::core::Column as _;
+/// The photo the renderer falls back to as a page's share image when the
+/// page's own `PageType` row is already known — callers listing several
+/// pages of possibly-shared types should resolve `PageType` rows once
+/// (e.g. one `WHERE id IN (…)`) and call this directly instead of
+/// [`fallback_share_image`], which looks its own up per call.
+///
+/// Uses [`crate::page_type::PageTypeHandler::widget_schema`], not
+/// `widgets()`: only the field *identity* is needed to find the image,
+/// never a field's current `value` (`widgets()` would load the
+/// extension row again for values this function throws away —
+/// `load_extension` below already has them).
+pub(crate) async fn fallback_share_image_for_type(
+    pool: &rustango::sql::Pool,
+    page: &crate::page::Page,
+    page_type: &crate::page_type_model::PageType,
+) -> Option<i64> {
     let page_id = page.id.get().copied()?;
-    let pt = crate::page_type_model::PageType::objects()
-        .where_(crate::page_type_model::PageType::id.eq(page.page_type_id))
-        .first(pool)
-        .await
-        .ok()??;
-    if let Some(handler) = crate::page_type::find_handler(&pt.type_name) {
-        let widgets = handler.widgets(pool, page_id).await.unwrap_or_default();
+    if let Some(handler) = crate::page_type::find_handler(&page_type.type_name) {
         let extension = handler.load_extension(pool, page_id).await.unwrap_or(Value::Null);
-        if let Some(id) = first_image_in_extension(&widgets, &extension) {
+        if let Some(id) = first_image_in_schema(handler.widget_schema(), &extension) {
             return Some(id);
         }
     }
     let (values, compiled) =
         crate::page_builder::values::values_for(pool, page_id, page.page_type_id, None).await?;
     crate::page_builder::values::first_media_id(&compiled, &values)
+}
+
+/// The photo the renderer falls back to as a page's share image — the
+/// same lookup, loading what it needs itself (the admin's SEO check uses
+/// it; the renderer passes the data it already has).
+pub(crate) async fn fallback_share_image(pool: &rustango::sql::Pool, page: &crate::page::Page) -> Option<i64> {
+    use rustango::core::Column as _;
+    let pt = crate::page_type_model::PageType::objects()
+        .where_(crate::page_type_model::PageType::id.eq(page.page_type_id))
+        .first(pool)
+        .await
+        .ok()??;
+    fallback_share_image_for_type(pool, page, &pt).await
 }
 
 thread_local! {
@@ -341,6 +377,149 @@ mod tests {
         let ext = json!({ "body": "", "photo": null });
         assert_eq!(first_image_in_extension(&widgets, &ext), None);
         assert_eq!(media_id(Some(&json!(0))), None);
+    }
+
+    #[test]
+    fn first_image_in_schema_matches_first_image_in_extension() {
+        // Same fixtures as `share_image_fallback_takes_the_first_photo_in_field_order`,
+        // through the no-DB `widget_schema()` path instead of a full `Widget` list —
+        // pins that the two never drift (see `fallback_share_image_for_type`).
+        use crate::widget::WidgetKind;
+        let schema: &[(&str, WidgetKind)] =
+            &[("heading", WidgetKind::Text), ("body", WidgetKind::Stream), ("photo", WidgetKind::MediaPicker)];
+        let body = r#"[{"type":"heading","value":{"text":"Hi"}},{"type":"image","value":{"media_id":"9"}}]"#;
+        let ext = json!({ "heading": "x", "body": body, "photo": 4 });
+        assert_eq!(first_image_in_schema(schema, &ext), Some(9));
+        let ext = json!({ "body": "[]", "photo": "4" });
+        assert_eq!(first_image_in_schema(schema, &ext), Some(4));
+        let ext = json!({ "body": "", "photo": null });
+        assert_eq!(first_image_in_schema(schema, &ext), None);
+    }
+
+    // ---- #N+1: `fallback_share_image_for_type` costs one query per page,
+    // not two (widgets() + load_extension() on the same row) ------------
+
+    struct FallbackTestHandler;
+
+    #[async_trait::async_trait]
+    impl crate::page_type::PageTypeHandler for FallbackTestHandler {
+        fn app_label(&self) -> &'static str {
+            "test"
+        }
+        fn type_name(&self) -> &'static str {
+            "MetaTagsFallbackTest"
+        }
+        fn verbose_name(&self) -> &'static str {
+            "Meta tags fallback test"
+        }
+        fn default_template(&self) -> &'static str {
+            "test.html"
+        }
+        fn widget_schema(&self) -> &'static [(&'static str, crate::widget::WidgetKind)] {
+            &[("photo", crate::widget::WidgetKind::MediaPicker)]
+        }
+        async fn load_extension(
+            &self,
+            pool: &rustango::sql::Pool,
+            page_id: i64,
+        ) -> Result<Value, rustango::sql::ExecError> {
+            let rows: Vec<(Option<i64>,)> = rustango::sql::raw_query_pool(
+                "SELECT photo FROM meta_tags_fallback_test_ext WHERE page_id = ?",
+                vec![rustango::core::SqlValue::I64(page_id)],
+                pool,
+            )
+            .await?;
+            Ok(json!({ "photo": rows.into_iter().next().and_then(|r| r.0) }))
+        }
+    }
+
+    inventory::submit! {
+        crate::page_type::PageTypeHandlerRegistration { factory: || Box::new(FallbackTestHandler) }
+    }
+
+    #[cfg(feature = "sqlite")]
+    async fn ddl_pool() -> rustango::sql::Pool {
+        let path = std::env::temp_dir()
+            .join(format!("rcms-fallback-share-image-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let pool = rustango::sql::Pool::connect(&format!("sqlite:{}?mode=rwc", path.display()))
+            .await
+            .expect("pool");
+        for entry in inventory::iter::<rustango::core::ModelEntry> {
+            if !entry.schema.managed {
+                continue;
+            }
+            let sql = rustango::migrate::ddl::create_table_if_not_exists_sql_with_dialect(
+                pool.dialect(),
+                entry.schema,
+            );
+            for stmt in sql.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+                rustango::sql::raw_execute_pool(&pool, stmt, Vec::new()).await.expect("ddl");
+            }
+        }
+        rustango::sql::raw_execute_pool(
+            &pool,
+            "CREATE TABLE meta_tags_fallback_test_ext (page_id INTEGER PRIMARY KEY, photo INTEGER)",
+            Vec::new(),
+        )
+        .await
+        .expect("ext ddl");
+        pool
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn fallback_share_image_for_type_costs_one_query_per_page_not_two() {
+        let pool = ddl_pool().await;
+        let mut page_type = crate::page_type_model::PageType {
+            id: rustango::sql::Auto::Unset,
+            app_label: "test".to_owned(),
+            type_name: "MetaTagsFallbackTest".to_owned(),
+            verbose_name: "Meta tags fallback test".to_owned(),
+            default_template: "test.html".to_owned(),
+            view_mode: "auto".to_owned(),
+            is_creatable: true,
+            allowed_parent_types: serde_json::json!([]),
+            allowed_child_types: serde_json::json!([]),
+            workflow: String::new(),
+            created_at: rustango::sql::Auto::Unset,
+            updated_at: rustango::sql::Auto::Unset,
+        };
+        page_type.save(&pool).await.expect("page type");
+        let type_id = page_type.id.get().copied().expect("type id");
+
+        const N: i64 = 5;
+        let mut pages = Vec::new();
+        for i in 0..N {
+            let page = crate::page::Page::create_root_pool(
+                &pool,
+                crate::tree_ops::NewPage::new(type_id, format!("Child {i}"), format!("child-{i}")),
+            )
+            .await
+            .expect("page");
+            let page_id = page.id.get().copied().expect("page id");
+            rustango::sql::raw_execute_pool(
+                &pool,
+                "INSERT INTO meta_tags_fallback_test_ext (page_id, photo) VALUES (?, 42)",
+                vec![rustango::core::SqlValue::I64(page_id)],
+            )
+            .await
+            .expect("ext row");
+            pages.push(page);
+        }
+
+        let queries = rustango::test_assertions::QueryCounter::scope(async {
+            for page in &pages {
+                let id = fallback_share_image_for_type(&pool, page, &page_type).await;
+                assert_eq!(id, Some(42));
+            }
+            rustango::test_assertions::QueryCounter::current()
+        })
+        .await;
+        assert_eq!(
+            queries, N as usize,
+            "one load_extension query per page — widget_schema() must not load the row again"
+        );
     }
 
     fn page_value(extra: serde_json::Value) -> tera::Value {
