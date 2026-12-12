@@ -3471,7 +3471,7 @@ dependencies = [
 [[package]]
 name = "rustango"
 version = "0.71.0"
-source = "git+https://github.com/ujeenet/rustango?tag=v0.71.0#390f4dcccd081b4b8e46f497242f5b81ffb1968c"
+source = "git+https://github.com/seun-otosho/rustango?branch=fork-only%2Fshared-tenancy-0.71#84ab24ba1bd13d5e4f551493ae7802ea6be7980d"
 dependencies = [
  "argon2",
  "async-stream",
@@ -3572,7 +3572,7 @@ dependencies = [
 [[package]]
 name = "rustango-macros"
 version = "0.71.0"
-source = "git+https://github.com/ujeenet/rustango?tag=v0.71.0#390f4dcccd081b4b8e46f497242f5b81ffb1968c"
+source = "git+https://github.com/seun-otosho/rustango?branch=fork-only%2Fshared-tenancy-0.71#84ab24ba1bd13d5e4f551493ae7802ea6be7980d"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
